@@ -1,0 +1,7 @@
+# Private keys (never upload these)
+.env
+.streamlit/secrets.toml
+
+# Python files made automatically
+__pycache__/
+.venv/
