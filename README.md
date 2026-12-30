@@ -45,6 +45,7 @@ The screenshots use sample data instead of real AI results. This repository prov
 - **The risk levels are AI estimates, not a safety assessment.** If the application cannot read the AI response, it shows "Low". Do not assume that "Low" means safe.
 - The difficulty score is experimental. It mainly follows the order of the steps.
 - Videos are sent to TwelveLabs for processing. Only use videos that you have permission to share.
+- Each video can be up to 200 MB and 1 hour long, with a resolution of at least 360p.
 - Different videos with the same file name will share the same saved results.
 - This version is for testing only. It does not verify the security certificate (`verify=False`) when it connects to TwelveLabs.
 - The slide templates are sample designs. You can replace them with your own.

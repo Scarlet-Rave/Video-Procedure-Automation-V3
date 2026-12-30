@@ -3,7 +3,7 @@ import json
 import re
 import uuid
 import tempfile
-from time import sleep
+from time import monotonic, sleep
 from io import BytesIO
 from copy import deepcopy
 from math import ceil
@@ -13,7 +13,7 @@ import streamlit as st
 import httpx
 from dotenv import load_dotenv
 from twelvelabs import TwelveLabs
-from twelvelabs.indexes import IndexesCreateRequestModelsItem
+from twelvelabs.types import AnalyzePromptV2, VideoContext_AssetId
 from docx import Document
 from pptx import Presentation
 from pptx.util import Pt
@@ -59,10 +59,10 @@ folder = os.path.join(os.path.dirname(__file__), "Templates")
 col1, col2 = st.columns(2)
 with col1:
     img1 = os.path.join(folder, "preview_concept_1.png")
-    if os.path.exists(img1): st.image(img1, use_container_width=True)
+    if os.path.exists(img1): st.image(img1, width='stretch')
 with col2:
     img2 = os.path.join(folder, "preview_concept_2.png")
-    if os.path.exists(img2): st.image(img2, use_container_width=True)
+    if os.path.exists(img2): st.image(img2, width='stretch')
 
 template_option = st.selectbox("Choose a PowerPoint template:", ["Concept 1","Concept 2"])
 template_files = {"Concept 1": os.path.join(folder,"Concept_1.pptx"),
@@ -116,49 +116,43 @@ def update_progress(value,message=""):
         sleep(0.05)
 
 # ====================
-# 🔹 TwelveLabs Indexing
+# 🔹 TwelveLabs Video Processing
 # ====================
-def create_index_if_needed(name="video-proc-index"):
-    update_progress(10,"Creating or fetching index...")
-    try:
-        index = client.indexes.create(
-            index_name=name,
-            models=[IndexesCreateRequestModelsItem(model_name="pegasus1.2",model_options=["visual","audio"])]
-        )
-        update_progress(20,"Index created")
-        return index.id
-    except Exception:
-        idxs = client.indexes.list()
-        for idx in idxs:
-            if getattr(idx,"index_name","")==name:
-                update_progress(20,"Using existing index")
-                return idx.id
-        raise RuntimeError("Failed to create or fetch index")
+MODEL_NAME = "pegasus1.6"
 
-def upload_and_index(video_path,index_id):
-    update_progress(25,"Uploading and indexing video...")
-    with open(video_path,"rb") as f:
-        task = client.tasks.create(index_id=index_id, video_file=f, request_options={"timeout":300})
-    task_id = task.id
-    update_progress(40,"Indexing video...")
-    task = client.tasks.wait_for_done(task_id=task_id)
-    if task.status!="ready":
-        raise RuntimeError("Indexing failed: "+str(task.status))
-    # 🔹 Correct video_id extraction
-    if hasattr(task, "video_id") and task.video_id:
-        return task.video_id
-    elif hasattr(task, "output") and isinstance(task.output, dict) and "video_id" in task.output:
-        return task.output["video_id"]
-    elif hasattr(task, "output") and isinstance(task.output, list):
-        for o in task.output:
-            if isinstance(o, dict) and "video_id" in o:
-                return o["video_id"]
-    raise RuntimeError("No valid video_id returned from TwelveLabs task")
+def upload_video(video_path):
+    update_progress(20, "Uploading video...")
+    with open(video_path, "rb") as f:
+        asset = client.assets.create(
+            method="direct",
+            file=(os.path.basename(video_path), f),
+            request_options={"timeout_in_seconds": 300},
+        )
+
+    # TwelveLabs needs some time to prepare the video before it can be analysed.
+    update_progress(40, "Preparing video...")
+    deadline = monotonic() + 900
+    while asset.status != "ready":
+        if asset.status == "failed":
+            raise RuntimeError("TwelveLabs could not read this video. Please try another file.")
+        if monotonic() > deadline:
+            raise RuntimeError("TwelveLabs took too long to prepare the video. Please try again later.")
+        sleep(5)
+        asset = client.assets.retrieve(asset.id)
+    update_progress(60, "Video is ready")
+    return asset.id
+
+def analyze_video(asset_id, prompt):
+    return client.analyze(
+        model_name=MODEL_NAME,
+        video=VideoContext_AssetId(asset_id=asset_id),
+        prompt_v_2=AnalyzePromptV2(input_text=prompt),
+    )
 
 # ====================
 # 🔹 Procedural Steps Extraction
 # ====================
-def ask_for_steps_bilingual(video_id):
+def ask_for_steps_bilingual(asset_id):
     update_progress(70,"Extracting procedural steps...")
     prompt="""
 Extract the procedural steps from this video.
@@ -179,7 +173,7 @@ Return strict JSON only (no extra text). Format exactly as:
 ]
 Do not include tools or commentary.
 """
-    res = client.analyze(video_id=video_id, prompt=prompt)
+    res = analyze_video(asset_id, prompt)
     text = getattr(res,"data",None) or getattr(res,"output",None) or str(res)
     m = re.search(r'(\[.*\])',text,flags=re.DOTALL)
     json_text = m.group(1) if m else text
@@ -437,7 +431,7 @@ def fill_pptx(template_stream,steps):
 # ====================
 # 🔹 Risk Analysis with TwelveLabs
 # ====================
-def generate_risk_and_precaution(step_text, video_id):
+def generate_risk_and_precaution(step_text, asset_id):
     """
     Use TwelveLabs to generate risk level, extra precaution, and estimated time for a step.
     """
@@ -450,7 +444,7 @@ Return a strict JSON like:
     "estimated_time": number (in minutes)
 }}
 """
-    res = client.analyze(video_id=video_id, prompt=prompt)
+    res = analyze_video(asset_id, prompt)
     text = getattr(res,"data",None) or getattr(res,"output",None) or str(res)
     m = re.search(r'(\{.*\})', text, flags=re.DOTALL)
     json_text = m.group(1) if m else text
@@ -503,7 +497,7 @@ def save_steps_to_access(steps, video_name=None):
             s["estimated_time"]=existing_steps[n]["estimated_time"]
         else:
             # 🔹 Use actual TwelveLabs data
-            risk,precaution,est_time = generate_risk_and_precaution(s.get("english",""), st.session_state.video_id)
+            risk,precaution,est_time = generate_risk_and_precaution(s.get("english",""), st.session_state.asset_id)
             s["risk_level"]=risk
             s["precaution"]=precaution
             s["estimated_time"]=est_time
@@ -549,7 +543,7 @@ def display_steps_interactive(steps):
         color=list(risk_counts.keys()),
         color_discrete_map={"Low":"green","Medium":"orange","High":"red"}
     )
-    st.plotly_chart(fig_pie,use_container_width=True,key=f"risk_chart_{uuid.uuid4()}")
+    st.plotly_chart(fig_pie,width='stretch',key=f"risk_chart_{uuid.uuid4()}")
     df_duration=pd.DataFrame([{"Step":f"Step {s['step']}","Duration":s["estimated_time"],"Risk":s.get("risk_level","Low")} for s in steps])
     per_bar_height=40
     total_chart_height=max(400,per_bar_height*len(steps))
@@ -572,7 +566,7 @@ def display_steps_interactive(steps):
         uniformtext_mode="hide"
     )
     st.markdown('<div style="overflow-y:auto; max-height:400px;">',unsafe_allow_html=True)
-    st.plotly_chart(fig_duration,use_container_width=True,key=f"duration_chart_{uuid.uuid4()}")
+    st.plotly_chart(fig_duration,width='stretch',key=f"duration_chart_{uuid.uuid4()}")
     st.markdown('</div>',unsafe_allow_html=True)
     search_query=st.text_input("🔍 Search for Step (press Enter to search)")
     for s in steps:
@@ -640,10 +634,9 @@ if uploaded_file and output_name_input:
         with open(video_path,"wb") as f:
             f.write(uploaded_file.getbuffer())
         try:
-            index_id=create_index_if_needed()
-            video_id=upload_and_index(video_path,index_id)
-            st.session_state.video_id = video_id  # 🔹 Save video_id in session
-            steps=ask_for_steps_bilingual(video_id)
+            asset_id=upload_video(video_path)
+            st.session_state.asset_id = asset_id  # 🔹 Save asset_id in session
+            steps=ask_for_steps_bilingual(asset_id)
             docx_path=os.path.join(temp_dir,f"{output_name_input}.docx")
             write_docx_bilingual(steps,docx_path)
             st.session_state.doc_ready=True
