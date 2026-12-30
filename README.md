@@ -52,7 +52,7 @@ The screenshots use sample data instead of real AI results. This repository prov
 
 ## Project structure
 
-| To change | Go to |
+| Section | File Location |
 | --- | --- |
 | Page text and buttons | The top of `app.py` |
 | Instructions given to the AI | `ask_for_steps_bilingual` in `app.py` |
